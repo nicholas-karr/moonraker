@@ -9,9 +9,16 @@
 # `timelapse:timelapse_event` notification that Mainsail's Timelapse page
 # expects.
 #
-# Each print's frames are kept in their own directory under tmp/ and deleted
-# only after a successful render. On klippy_ready, any directory left behind
-# by an interrupted print is rendered as "<job>-recovered.mp4".
+# Every enabled webcam in Moonraker's webcam registry is captured on each
+# layer, and each camera is rendered to its own video. The registry is read
+# again for every frame, so a camera that is added, removed, disabled or
+# unplugged during a print is picked up or dropped on the next layer. The
+# `camera` setting limits capture to one named webcam.
+#
+# Each print's frames are kept in their own directory under tmp/, with one
+# subdirectory per camera, and deleted only after a successful render.
+# On klippy_ready, any directory left behind by an interrupted print is
+# rendered as "<job>-recovered.mp4".
 #
 # Limitations: head parking only supports rectangular-bed cartesian/corexy
 # kinematics, and only "layermacro" mode is implemented (`mode` is accepted so
@@ -30,7 +37,7 @@ import shlex
 import shutil
 import time
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from ..common import RequestType
 
@@ -40,12 +47,14 @@ if TYPE_CHECKING:
     from .klippy_apis import KlippyAPI
     from .shell_command import ShellCommandFactory
     from .database import MoonrakerDatabase
-    from .webcam import WebcamManager
+    from .webcam import WebcamManager, WebCam
 
 DB_NAMESPACE = "timelapse"
 JOB_META_FILENAME = "job.json"
 FRAME_GLOB_PATTERN = "frame_*.jpg"
 FRAME_NAME_FMT = "frame_%06d.jpg"
+# Used only when no webcam is registered in Moonraker.
+FALLBACK_CAMERA = ("default", "http://127.0.0.1:8080/snapshot")
 
 # Settings read and written by Mainsail through
 # machine.timelapse.{get,post}_settings. Names and types must match
@@ -108,6 +117,11 @@ def _sanitize_job_stem(gcode_filename: str) -> str:
     stem = os.path.splitext(os.path.basename(gcode_filename or "print"))[0]
     stem = re.sub(r"[^A-Za-z0-9_-]+", "_", stem).strip("_") or "print"
     return stem[:40]
+
+
+def _camera_slug(name: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "_", name).strip("_")
+    return slug[:30] or "camera"
 
 
 class Timelapse:
@@ -261,16 +275,16 @@ class Timelapse:
                 and meta is not None
                 and self.current_job is None
             ):
-                framecount = len(self._job_frames(entry.path))
+                framecount, lastframefile = self._last_frame_info(entry.path)
                 self.current_job = {
                     "dir": entry.path,
                     "gcode_file": meta.get("gcode_file", ""),
                     "framecount": framecount,
-                    "lastframefile": (
-                        f"{os.path.basename(entry.path)}/"
-                        f"{FRAME_NAME_FMT % framecount}"
-                        if framecount else ""
-                    ),
+                    "lastframefile": lastframefile,
+                    "cameras": {
+                        slug: len(self._job_frames(path))
+                        for slug, path in self._camera_dirs(entry.path)
+                    },
                 }
                 continue
             if meta is not None and meta.get("completed"):
@@ -305,8 +319,42 @@ class Timelapse:
         except (OSError, ValueError):
             return None
 
-    def _job_frames(self, job_dir: str) -> List[str]:
-        return sorted(glob.glob(os.path.join(job_dir, FRAME_GLOB_PATTERN)))
+    def _job_frames(self, frames_dir: str) -> List[str]:
+        return sorted(glob.glob(os.path.join(frames_dir, FRAME_GLOB_PATTERN)))
+
+    def _camera_dirs(self, job_dir: str) -> List[Tuple[str, str]]:
+        # (camera slug, frames directory) for every camera with frames. A job
+        # written before cameras had subdirectories holds its frames
+        # directly in job_dir and has the slug "".
+        dirs: List[Tuple[str, str]] = []
+        if self._job_frames(job_dir):
+            dirs.append(("", job_dir))
+        try:
+            entries = sorted(os.scandir(job_dir), key=lambda e: e.name)
+        except FileNotFoundError:
+            return dirs
+        for entry in entries:
+            if entry.is_dir() and self._job_frames(entry.path):
+                dirs.append((entry.name, entry.path))
+        return dirs
+
+    def _last_frame_info(self, job_dir: str) -> Tuple[int, str]:
+        # Frame count of the busiest camera and the newest frame of any
+        # camera, as paths relative to the timelapse tmp directory.
+        job_name = os.path.basename(job_dir)
+        framecount = 0
+        newest = ("", 0.)
+        for slug, frames_dir in self._camera_dirs(job_dir):
+            frames = self._job_frames(frames_dir)
+            framecount = max(framecount, len(frames))
+            try:
+                mtime = os.path.getmtime(frames[-1])
+            except OSError:
+                continue
+            if mtime >= newest[1]:
+                rel = (f"{job_name}/{slug}/" if slug else f"{job_name}/")
+                newest = (rel + os.path.basename(frames[-1]), mtime)
+        return framecount, newest[0]
 
     async def _start_job(self, gcode_filename: str) -> None:
         if self.current_job is not None:
@@ -336,6 +384,7 @@ class Timelapse:
             "gcode_file": os.path.basename(gcode_filename),
             "framecount": 0,
             "lastframefile": "",
+            "cameras": {},
         }
 
     async def _end_job(self) -> None:
@@ -416,17 +465,34 @@ class Timelapse:
         except self.server.error:
             logging.exception(f"timelapse: error running {gcommand}")
 
-    async def _get_snapshot_url(self) -> str:
-        if self.config["camera"]:
+    async def _get_cameras(self) -> List[Tuple[str, str]]:
+        # (slug, snapshot URL) for each camera to capture right now. Read
+        # for every frame so the set follows the webcam registry.
+        cams: List[WebCam] = []
+        try:
+            wcmgr: WebcamManager = self.server.lookup_component("webcam")
+            cams = [
+                cam for cam in wcmgr.get_webcams().values()
+                if cam.enabled and cam.snapshot_url
+            ]
+        except Exception:
+            logging.exception("timelapse: error reading webcam config")
+        chosen = self.config["camera"]
+        if chosen:
+            # A chosen camera that has since been removed or disabled falls
+            # back to all cameras.
+            cams = [c for c in cams if c.name == chosen] or cams
+        slugs = [_camera_slug(cam.name) for cam in cams]
+        result: List[Tuple[str, str]] = []
+        for cam, slug in zip(cams, slugs):
+            if slugs.count(slug) > 1:
+                slug = f"{slug}_{cam.uid[:6]}"
             try:
-                wcmgr: WebcamManager = self.server.lookup_component("webcam")
-                cams = wcmgr.get_webcams()
-                cam = cams.get(self.config["camera"])
-                if cam is not None:
-                    return await cam.get_snapshot_url()
+                result.append((slug, await cam.get_snapshot_url()))
             except Exception:
-                logging.exception("timelapse: error reading webcam config")
-        return "http://127.0.0.1:8080/snapshot"
+                logging.exception(
+                    "timelapse: bad snapshot URL for webcam %s", cam.name)
+        return result or [FALLBACK_CAMERA]
 
     async def _newframe(self) -> None:
         # Two layers can request a frame before the first capture finishes.
@@ -440,39 +506,54 @@ class Timelapse:
             logging.info("timelapse: newframe requested with no active job")
             return
 
-        snapshot_url = await self._get_snapshot_url()
-        framefile = FRAME_NAME_FMT % (job["framecount"] + 1)
-        dest = os.path.join(job["dir"], framefile)
-        cmd = shlex.join([
-            "curl", "-sf", "--max-time", "5", snapshot_url, "-o", dest,
-        ])
-
-        shell_cmd: ShellCommandFactory = self.server.lookup_component(
-            "shell_command")
-        scmd = shell_cmd.build_shell_command(cmd)
-        try:
-            success = await scmd.run(timeout=6., verbose=False)
-        except Exception:
-            logging.exception(f"timelapse: error running '{cmd}'")
-            success = False
-
+        cameras = await self._get_cameras()
+        outcomes = await asyncio.gather(*(
+            self._capture_camera(job, slug, url) for slug, url in cameras
+        ))
         result: Dict[str, Any] = {"action": "newframe"}
-        if success and os.path.isfile(dest):
-            job["framecount"] += 1
-            job["lastframefile"] = f"{os.path.basename(job['dir'])}/{framefile}"
+        captured = [o for o in outcomes if o is not None]
+        if captured:
+            job["framecount"] = max(job["cameras"].values())
+            job["lastframefile"] = captured[-1]
             result.update({
                 "frame": str(job["framecount"]),
                 "framefile": job["lastframefile"],
                 "status": "success",
             })
         else:
-            logging.info(f"timelapse: capturing frame failed: {cmd}")
-            try:
-                os.remove(dest)
-            except OSError:
-                pass
             result["status"] = "error"
         self._notify(result)
+
+    async def _capture_camera(
+        self, job: Dict[str, Any], slug: str, snapshot_url: str
+    ) -> Optional[str]:
+        # Returns the new frame's path relative to the tmp directory, or
+        # None if this camera failed (for example because it was unplugged).
+        frames_dir = os.path.join(job["dir"], slug)
+        framenum = job["cameras"].get(slug, 0) + 1
+        framefile = FRAME_NAME_FMT % framenum
+        dest = os.path.join(frames_dir, framefile)
+        cmd = shlex.join([
+            "curl", "-sf", "--max-time", "5", snapshot_url, "-o", dest,
+        ])
+        shell_cmd: ShellCommandFactory = self.server.lookup_component(
+            "shell_command")
+        scmd = shell_cmd.build_shell_command(cmd)
+        try:
+            os.makedirs(frames_dir, exist_ok=True)
+            success = await scmd.run(timeout=6., verbose=False)
+        except Exception:
+            logging.exception(f"timelapse: error running '{cmd}'")
+            success = False
+        if success and os.path.isfile(dest):
+            job["cameras"][slug] = framenum
+            return f"{os.path.basename(job['dir'])}/{slug}/{framefile}"
+        logging.info(f"timelapse: capturing frame failed: {cmd}")
+        try:
+            os.remove(dest)
+        except OSError:
+            pass
+        return None
 
     def _call_render(self) -> None:
         target = self._status_target_dir()
@@ -531,8 +612,8 @@ class Timelapse:
             self.render_running = False
 
     async def _render_job_impl(self, job_dir: str, suffix: str) -> None:
-        frames = self._job_frames(job_dir)
-        if not frames:
+        camera_dirs = self._camera_dirs(job_dir)
+        if not camera_dirs:
             logging.info(f"timelapse: no frames to render in {job_dir}")
             shutil.rmtree(job_dir, ignore_errors=True)
             return
@@ -543,8 +624,25 @@ class Timelapse:
             )
             return
 
-        self.render_progress = 0
         meta = self._read_job_meta(job_dir) or {}
+        all_rendered = True
+        for slug, frames_dir in camera_dirs:
+            rendered = await self._render_camera(
+                job_dir, frames_dir, slug, suffix, meta)
+            if rendered and frames_dir != job_dir:
+                shutil.rmtree(frames_dir, ignore_errors=True)
+            all_rendered = all_rendered and rendered
+        if all_rendered:
+            shutil.rmtree(job_dir, ignore_errors=True)
+        if self.current_job is not None and self.current_job["dir"] == job_dir:
+            self.current_job = None
+
+    async def _render_camera(
+        self, job_dir: str, frames_dir: str, slug: str, suffix: str,
+        meta: Dict[str, Any]
+    ) -> bool:
+        frames = self._job_frames(frames_dir)
+        self.render_progress = 0
         gcode_stem = _sanitize_job_stem(meta.get("gcode_file", ""))
         # A user-supplied format may contain a path separator, which would
         # move the output outside out_dir.
@@ -552,7 +650,7 @@ class Timelapse:
             r"[\\/]+", "_",
             datetime.now().strftime(self.config["time_format_code"]))
         out_stem = self._unique_output_stem(
-            f"{gcode_stem}_{date_time}{suffix}")
+            f"{gcode_stem}_{date_time}{'_' + slug if slug else ''}{suffix}")
 
         last_real_frame = frames[-1]
         duplicates: List[str] = []
@@ -560,13 +658,13 @@ class Timelapse:
         if n_dupes > 0:
             for i in range(n_dupes):
                 dupe = os.path.join(
-                    job_dir, FRAME_NAME_FMT % (len(frames) + i + 1))
+                    frames_dir, FRAME_NAME_FMT % (len(frames) + i + 1))
                 try:
                     shutil.copy(last_real_frame, dupe)
                     duplicates.append(dupe)
                 except OSError as err:
                     logging.info(f"timelapse: duplicating last frame failed: {err}")
-            frames = self._job_frames(job_dir)
+            frames = self._job_frames(frames_dir)
 
         if self.config["variable_fps"]:
             fps = len(frames) // max(self.config["targetlength"], 1)
@@ -575,10 +673,10 @@ class Timelapse:
         else:
             fps = self.config["output_framerate"]
 
-        tmp_output = os.path.join(job_dir, out_stem + ".mp4")
+        tmp_output = os.path.join(frames_dir, out_stem + ".mp4")
         argv = [
             self.ffmpeg_binary_path, "-y", "-r", str(fps),
-            "-i", os.path.join(job_dir, FRAME_NAME_FMT),
+            "-i", os.path.join(frames_dir, FRAME_NAME_FMT),
         ]
         vf = self._rotation_filter()
         if vf:
@@ -594,7 +692,7 @@ class Timelapse:
         argv.append(tmp_output)
         cmd = shlex.join(argv)
 
-        logging.info(f"timelapse: rendering {job_dir} -> {out_stem}.mp4")
+        logging.info(f"timelapse: rendering {frames_dir} -> {out_stem}.mp4")
         self._notify({
             "action": "render", "status": "started",
             "framecount": str(len(frames)),
@@ -638,7 +736,6 @@ class Timelapse:
                     result["previewimage"] = out_stem + ".jpg"
                 except OSError as err:
                     logging.info(f"timelapse: copying preview image failed: {err}")
-            shutil.rmtree(job_dir, ignore_errors=True)
             result.update({
                 "status": "success",
                 "filename": out_stem + ".mp4",
@@ -648,11 +745,9 @@ class Timelapse:
         else:
             result.update({"status": "error", "cmd": cmd})
             logging.info(
-                f"timelapse: render failed, frames kept at {job_dir}")
-
-        if self.current_job is not None and self.current_job["dir"] == job_dir:
-            self.current_job = None
+                f"timelapse: render failed, frames kept at {frames_dir}")
         self._notify(result)
+        return bool(success)
 
     def _render_progress_cb(self, data: bytes, framecount: int) -> None:
         text = data.decode("utf-8", "ignore")
@@ -710,12 +805,8 @@ class Timelapse:
         target = self._status_target_dir()
         if target is None:
             return {"framecount": 0, "lastframefile": ""}
-        frames = self._job_frames(target)
-        lastframefile = (
-            f"{os.path.basename(target)}/{os.path.basename(frames[-1])}"
-            if frames else ""
-        )
-        return {"framecount": len(frames), "lastframefile": lastframefile}
+        framecount, lastframefile = self._last_frame_info(target)
+        return {"framecount": framecount, "lastframefile": lastframefile}
 
     async def _handle_render_request(self, web_request: WebRequest) -> Dict[str, Any]:
         target = self._status_target_dir()

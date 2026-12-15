@@ -16,6 +16,7 @@ from enum import Enum, Flag, auto
 from abc import ABCMeta, abstractmethod
 from .utils import Sentinel
 from .utils import json_wrapper as jsonw
+from .utils import command_audit
 from .utils.exceptions import ServerError, AgentError
 
 # Annotation imports
@@ -802,6 +803,11 @@ class JsonRPC:
                 return self.build_error(
                     -32602, "Invalid params:", req_id, method_name=method_name
                 )
+        if command_audit.is_command(api_definition.http_path):
+            command_audit.audit(
+                api_definition.http_path, params,
+                f"jsonrpc {command_audit.describe_transport(transport)}"
+            )
         return await self.execute_method(
             method_name, request_type, api_definition, req_id, transport, params
         )

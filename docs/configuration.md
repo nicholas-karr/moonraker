@@ -3408,9 +3408,17 @@ klipper_repo: ~/klipper
 
 Records one frame per layer and renders each print to a video, for
 Mainsail's Timelapse page.  Frames are captured by the `TIMELAPSE_TAKE_FRAME`
-macro, which the slicer calls on each layer change.  Each print's frames are
-kept until its video renders successfully, and frames left by an interrupted
-print are rendered as `<job>-recovered.mp4` after the next Klipper start.
+macro, which the slicer calls on each layer change.  Every enabled webcam
+with a snapshot URL is captured, and each gets its own video named
+`<job>_<time>_<webcam>.mp4`.  The [webcam](#webcam) list is read again on
+every layer, so a webcam added, removed or disabled during a print is
+picked up on the next layer, and a webcam whose snapshot fails (for example
+an unplugged one) is skipped for that layer.  Set `camera` to a webcam name
+to record only that one; if it is removed or disabled, all webcams are
+recorded.  If no webcam is registered, `http://127.0.0.1:8080/snapshot` is
+used.  Each print's frames are kept until its video renders successfully,
+and frames left by an interrupted print are rendered as
+`<job>_<time>_<webcam>-recovered.mp4` after the next Klipper start.
 Only the "layermacro" mode is supported, and head parking only supports
 rectangular cartesian and corexy printers.  See
 [the timelapse endpoints](external_api/machine.md#get-timelapse-settings).

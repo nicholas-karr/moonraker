@@ -5,7 +5,8 @@ import os
 import pytest
 
 from moonraker.common import RequestType
-from moonraker.components.timelapse import DEFAULT_SETTINGS, Timelapse
+from moonraker.components.timelapse import (
+    DEFAULT_SETTINGS, FALLBACK_CAMERA, Timelapse)
 
 
 def test_unique_output_stem_avoids_existing_video_and_preview(tmp_path):
@@ -130,13 +131,14 @@ def test_overlapping_captures_get_distinct_frame_numbers(tmp_path):
     timelapse.capture_lock = asyncio.Lock()
     timelapse.current_job = {
         "dir": str(tmp_path), "framecount": 0, "lastframefile": "",
+        "cameras": {},
     }
     timelapse.server = _RecordingShellServer()
 
-    async def snapshot_url():
-        return "http://snapshot"
+    async def cameras():
+        return [("cam", "http://snapshot")]
 
-    timelapse._get_snapshot_url = snapshot_url
+    timelapse._get_cameras = cameras
     timelapse._notify = lambda result: None
 
     async def capture_twice():
@@ -145,9 +147,153 @@ def test_overlapping_captures_get_distinct_frame_numbers(tmp_path):
     asyncio.run(capture_twice())
 
     assert timelapse.current_job["framecount"] == 2
-    assert sorted(p.name for p in tmp_path.iterdir()) == [
+    assert sorted(p.name for p in (tmp_path / "cam").iterdir()) == [
         "frame_000001.jpg", "frame_000002.jpg",
     ]
+
+
+class _Cam:
+    def __init__(self, name, enabled=True, snapshot_url="/cam/?action=snapshot"):
+        self.name = name
+        self.enabled = enabled
+        self.snapshot_url = snapshot_url
+        self.uid = name.lower().replace(" ", "") + "-uid"
+
+    async def get_snapshot_url(self):
+        return "http://127.0.0.1" + self.snapshot_url + self.name
+
+
+def _timelapse_with_cams(cams, camera=""):
+    timelapse = Timelapse.__new__(Timelapse)
+    timelapse.config = {"camera": camera}
+    registry = {c.name: c for c in cams}
+
+    class _Server:
+        def lookup_component(self, name):
+            assert name == "webcam"
+            return type("W", (), {"get_webcams": lambda s: registry})()
+
+    timelapse.server = _Server()
+    return timelapse, registry
+
+
+def test_get_cameras_uses_every_enabled_webcam_and_follows_changes():
+    timelapse, registry = _timelapse_with_cams(
+        [_Cam("Cam 1"), _Cam("Cam 2"), _Cam("Off", enabled=False),
+         _Cam("NoUrl", snapshot_url="")])
+    assert [s for s, _ in asyncio.run(timelapse._get_cameras())] == [
+        "Cam_1", "Cam_2"]
+
+    registry["Cam 3"] = _Cam("Cam 3")
+    del registry["Cam 1"]
+    assert [s for s, _ in asyncio.run(timelapse._get_cameras())] == [
+        "Cam_2", "Cam_3"]
+
+
+def test_get_cameras_camera_setting_limits_capture_until_it_disappears():
+    timelapse, registry = _timelapse_with_cams(
+        [_Cam("Cam 1"), _Cam("Cam 2")], camera="Cam 2")
+    assert [s for s, _ in asyncio.run(timelapse._get_cameras())] == ["Cam_2"]
+
+    del registry["Cam 2"]
+    assert [s for s, _ in asyncio.run(timelapse._get_cameras())] == ["Cam_1"]
+
+
+def test_get_cameras_falls_back_when_no_webcam_is_registered():
+    timelapse, _ = _timelapse_with_cams([])
+    assert asyncio.run(timelapse._get_cameras()) == [FALLBACK_CAMERA]
+
+
+def test_get_cameras_disambiguates_names_with_the_same_slug():
+    timelapse, _ = _timelapse_with_cams([_Cam("A b"), _Cam("A_b")])
+    slugs = [s for s, _ in asyncio.run(timelapse._get_cameras())]
+    assert len(set(slugs)) == 2
+
+
+def test_capture_skips_a_failed_camera_and_keeps_the_others(tmp_path):
+    timelapse = Timelapse.__new__(Timelapse)
+    timelapse.capture_lock = asyncio.Lock()
+    job = {"dir": str(tmp_path), "framecount": 0, "lastframefile": "",
+           "cameras": {}}
+    timelapse.current_job = job
+    notes = []
+    timelapse._notify = notes.append
+
+    class _Shell:
+        def lookup_component(self, name):
+            return self
+
+        def build_shell_command(self, cmd, **kwargs):
+            class _Cmd:
+                async def run(self, **kw):
+                    if "unplugged" in cmd:
+                        return False
+                    with open(cmd.split()[-1], "wb") as f:
+                        f.write(b"jpg")
+                    return True
+            return _Cmd()
+
+    timelapse.server = _Shell()
+
+    async def cameras():
+        return [("good", "http://good"), ("gone", "http://unplugged")]
+
+    timelapse._get_cameras = cameras
+    asyncio.run(timelapse._newframe())
+
+    assert job["cameras"] == {"good": 1}
+    assert not (tmp_path / "gone").exists() or not list(
+        (tmp_path / "gone").iterdir())
+    assert notes[-1]["status"] == "success"
+    assert job["lastframefile"].endswith("/good/frame_000001.jpg")
+
+    async def only_gone():
+        return [("gone", "http://unplugged")]
+
+    timelapse._get_cameras = only_gone
+    asyncio.run(timelapse._newframe())
+    assert notes[-1]["status"] == "error"
+
+
+def test_render_makes_one_video_per_camera(tmp_path):
+    timelapse = Timelapse.__new__(Timelapse)
+    timelapse.render_running = False
+    timelapse.render_progress = 0
+    timelapse.current_job = None
+    timelapse.out_dir = str(tmp_path / "out")
+    (tmp_path / "out").mkdir()
+    timelapse.ffmpeg_binary_path = str(tmp_path / "ffmpeg")
+    (tmp_path / "ffmpeg").touch()
+    job_dir = tmp_path / "job"
+    for cam in ("front", "side"):
+        (job_dir / cam).mkdir(parents=True)
+        (job_dir / cam / "frame_000001.jpg").touch()
+    (job_dir / "job.json").write_text(json.dumps({"gcode_file": "part.gcode"}))
+    timelapse.config = dict(DEFAULT_SETTINGS)
+    timelapse.config["duplicatelastframe"] = 0
+    timelapse.config["time_format_code"] = "T"
+    events = []
+    timelapse._notify = events.append
+
+    class _Shell:
+        def lookup_component(self, name):
+            return self
+
+        def build_shell_command(self, cmd, **kwargs):
+            class _Cmd:
+                async def run(self, **kw):
+                    open(cmd.split()[-1], "wb").close()
+                    return True
+            return _Cmd()
+
+    timelapse.server = _Shell()
+    asyncio.run(timelapse._render_job(str(job_dir), ""))
+
+    assert sorted(p.name for p in (tmp_path / "out").glob("*.mp4")) == [
+        "part_T_front.mp4", "part_T_side.mp4"]
+    assert not job_dir.exists()
+    done = [e["filename"] for e in events if e.get("status") == "success"]
+    assert sorted(done) == ["part_T_front.mp4", "part_T_side.mp4"]
 
 
 class _KlippyApisStub:

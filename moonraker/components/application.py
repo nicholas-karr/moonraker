@@ -34,6 +34,7 @@ from ..common import (
     KlippyState
 )
 from ..utils import json_wrapper as jsonw
+from ..utils import command_audit
 from streaming_form_data import StreamingFormDataParser, ParseFailedException
 from streaming_form_data.targets import FileTarget, ValueTarget, SHA256Target
 
@@ -696,6 +697,11 @@ class DynamicRequestHandler(AuthorizedRequestHandler):
         transport = self.get_associated_websocket()
         req = f"{self.request.method} {self.request.path}"
         self._log_debug(f"HTTP Request::{req}", args)
+        if command_audit.is_command(self.api_defintion.http_path):
+            command_audit.audit(
+                self.api_defintion.http_path, args,
+                f"http {command_audit.describe_request(self.request)}"
+            )
         try:
             ip = parse_ip_address(self.request.remote_ip or "")
             result = await self.api_defintion.request(
